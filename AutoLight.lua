@@ -5,6 +5,7 @@ local operation, lastResult, lastFinished, timer
 local events = {}
 local retryAt = 0
 local inspections = {}
+local lightWords = { "lantern", "lamp", "torch" }
 local nightRaces = { dragon = true, draco = true, drake = true, wyrm = true, leuian = true, hithual = true }
 
 local function trim(value)
@@ -80,6 +81,37 @@ local function pickSource(items, tried)
     return best
 end
 
+local function hudInventory(name)
+    local hud = DGHUD and DGHUD.controller
+    local state = hud and hud.last_state
+    if not state or trim(state.character and state.character.name) ~= name then return end
+    local refresh = hud.quiet_refresh
+    if not refresh then return end
+    local pack = refresh.pack and refresh.pack.state
+    local inside
+    if pack and not pack.note and type(pack.items) == "table" then
+        inside = {}
+        for _, item in ipairs(pack.items) do inside[#inside + 1] = { name = itemName(item.name) } end
+    end
+    local snapshot = hud.collector and hud.collector.snapshot and hud.collector.snapshot.inventory
+    local stamp = refresh.updated and refresh.updated.inventory
+    local age = type(stamp) == "number" and os.time() - stamp
+    if not snapshot or snapshot.incomplete or not snapshot.total_weight or not age or age < 0 or age > 30 then
+        return nil, inside
+    end
+    local vitals = gmcp and gmcp.Char and gmcp.Char.Vitals or {}
+    if vitals.shield_readied ~= false then return nil, inside end
+    local inv = {}
+    for _, item in ipairs(snapshot.items or {}) do
+        local location = trim(item.location)
+        if location == "left hand" or location == "shield arm" or location == "both hands"
+            or location == "two hands" then return nil, inside end
+        if item.section ~= "equipped" and item.section ~= "carried" then return nil, inside end
+        inv[#inv + 1] = { name = itemName(item.name), slot = item.section == "equipped" and "(" .. location .. ")" or nil }
+    end
+    return inv, inside
+end
+
 local function finish(success, note)
     if not operation then return end
     operation = nil
@@ -92,14 +124,16 @@ end
 
 function light.isRunning() return operation ~= nil end
 function light.result() return lastFinished, lastResult end
-function light.request(fromScript)
+function light.request(fromScript, dark)
     if operation then return true end
     local name, race = identity()
     if name == "" or race == "" or getEpoch() < retryAt then return false end
     local enabled = mode()
     if not enabled and not (fromScript and not hasNightVision(race)) then return false end
     local now = getEpoch()
-    operation = { character = name, phase = "inventory", tried = {}, now = now + 0.25, started = now }
+    local inv, pack = hudInventory(name)
+    operation = { character = name, phase = inv and "decide" or "inventory", inv = inv, cachedInventory = inv ~= nil,
+        hudPack = pack, packDark = dark == true, packTried = {}, tried = {}, now = now + 0.25, started = now }
     raiseEvent("dgAutoLight.started")
     return true
 end
@@ -126,7 +160,7 @@ end
 
 local function inventoryReady(inv)
     local op = operation
-    op.pending, op.phase, op.inv = nil, "decide", inv
+    op.pending, op.phase, op.inv, op.cachedInventory = nil, "decide", inv, false
 end
 
 local function decide(op)
@@ -142,6 +176,7 @@ local function decide(op)
             carried[#carried + 1] = item
         end
     end
+    if op.packDark and held and sourcePriority(held.name) then op.tried[base(held.name)] = true end
     local candidate = pickSource(carried, op.tried)
     if held and sourcePriority(held.name) then
         if (held.name:match("^glowing ") or held.name:match("^flaming ") or held.name:match("^lit "))
@@ -151,6 +186,7 @@ local function decide(op)
         op.tried[base(held.name)] = true
     end
     if (not candidate or held or op.stow) and not pack then
+        if op.cachedInventory then return readAgain() end
         return finish(false, "Carry one backpack for spare lights and left-hand gear.")
     end
     local packWord = pack and selectItem(inv, pack, "backpack")
@@ -172,8 +208,24 @@ local function decide(op)
         if not selector then return finish(false, "Could not find the removed item in carried inventory.") end
         return issue("put " .. selector .. " in " .. packWord, "stow", target)
     end
-    if not candidate and not op.inside then return issue("look in " .. packWord, "pack") end
-    local spare = not candidate and pickSource(op.inside, op.tried)
+    if not candidate and not op.inside and not op.packDark then return issue("look in " .. packWord, "pack") end
+    local spare = not candidate and op.inside and pickSource(op.inside, op.tried)
+    if not candidate and op.packDark then
+        local saved = op.hudPack and pickSource(op.hudPack, op.tried)
+        local word = saved and wordFor(saved.name)
+        if not word or op.packTried[word] then
+            word = nil
+            for _, fallback in ipairs(lightWords) do
+                if not op.packTried[fallback] then word = fallback; break end
+            end
+        end
+        if word then
+            op.packTried[word] = true
+            issue("get " .. word .. " from " .. packWord, "get")
+            op.pending.word = word
+            return
+        end
+    end
     if not candidate and not spare then
         return finish(false, "No usable lantern, lamp, or torch in inventory or your backpack.")
     end
@@ -254,7 +306,7 @@ end
 function light.waitForLocalLight(state, line)
     if not light.isDark(line) or light.remoteLookPending() then return false end
     if state.autoLightWait then return true end
-    if not light.request(true) then return false end
+    if not light.request(true, true) then return false end
     state.autoLightWait = { character = identity(), room = roomNumber() }
     return true
 end
@@ -279,8 +331,16 @@ local function observe(raw)
         return
     end
     if line == "** command queue cleared." then inspections = {} end
-    if light.isDark(raw) then light.request(false); return end
     local op = operation
+    if light.isDark(raw) then
+        local pending = op and op.pending
+        if pending and pending.phase == "pack" then
+            op.packDark, op.pending = true, nil
+        else
+            light.request(false, true)
+        end
+        return
+    end
     if not op then
         if line:match("^you light the .+%.$") or line == "this room is illuminated."
             or line == "this area is illuminated." then
@@ -329,9 +389,17 @@ local function observe(raw)
     elseif phase == "get" then
         local got = line:match("^you remove the (.+) from your .-backpack%.$")
         if got then
-            if base(itemName(got)) ~= base(item.name) then return finish(false, "Backpack reply named a different item.") end
+            if pending.word and wordFor(itemName(got)) ~= pending.word
+                or item and base(itemName(got)) ~= base(item.name) then
+                return finish(false, "Backpack reply named a different item.")
+            end
             op.inside = nil
             return readAgain()
+        end
+        if pending.word and (line:match("^i don't see any .- in there!$")
+            or line:match("^you don't see any .- in there!$") or line == "i don't see what you are referring to.") then
+            op.pending = nil
+            return
         end
     elseif phase == "ready" then
         local lit = line:match("^you light the (.+)%.$")
@@ -352,6 +420,10 @@ local function observe(raw)
     if failed then
         if line == "** command queue cleared." or line:match("^%* type%-ahead queue full") then
             return finish(false, "Light setup was interrupted by the game queue.")
+        end
+        if phase == "ready" and op.cachedInventory then
+            if item and not line:match("^your left hand") then op.tried[base(item.name)] = true end
+            return readAgain()
         end
         if phase == "ready" and item and not line:match("^your left hand") then
             op.tried[base(item.name)] = true
