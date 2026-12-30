@@ -1,0 +1,393 @@
+local config = ...
+local settings, say = config.settings, config.say
+local light = {}
+local operation, lastResult, lastFinished, timer
+local events = {}
+local retryAt = 0
+local inspections = {}
+local nightRaces = { dragon = true, draco = true, drake = true, wyrm = true, leuian = true, hithual = true }
+
+local function trim(value)
+    return type(value) == "string" and value:match("^[%s%c]*(.-)[%s%c]*$"):lower() or ""
+end
+
+local function identity()
+    local status = gmcp and gmcp.Char and gmcp.Char.Status or {}
+    return trim(status.name), trim(status.race)
+end
+
+local function hasNightVision(race)
+    return nightRaces[race] or race:find("dragon", 1, true) ~= nil
+end
+
+local function mode()
+    local name, race = identity()
+    local override = settings[name]
+    if override == "on" or override == "off" then return override == "on", override end
+    return race ~= "" and not hasNightVision(race), "auto"
+end
+
+local function itemName(value)
+    return trim(value):gsub("%s+", " "):gsub("^an? ", ""):gsub("^the ", ""):gsub("^some ", "")
+end
+
+local function base(name)
+    local prefix = { glowing = true, flaming = true, burning = true, lit = true, unlit = true,
+        spent = true, empty = true, broken = true, ruined = true, damaged = true, worn = true,
+        open = true, closed = true, locked = true }
+    while true do
+        local word, rest = name:match("^(%a+) (.+)$")
+        if not word or not prefix[word] then return name end
+        name = rest
+    end
+end
+
+local function wordFor(name)
+    return name:match("([a-z][a-z0-9'-]*)$")
+end
+
+local function hasWord(name, word)
+    for match in name:gmatch("[a-z][a-z0-9'-]*") do
+        if match == word then return true end
+    end
+    return false
+end
+
+local function sourcePriority(name)
+    if name:match("^broken ") or name:match("^ruined ") or name:match("^spent ")
+        or name:match("^empty ") then return end
+    local word = wordFor(name)
+    if word == "lantern" then return 1 end
+    if word == "lamp" then return 2 end
+    if word == "torch" then return 3 end
+end
+
+local function selectItem(items, item, word)
+    if not word then return end
+    local ordinal = 0
+    for _, candidate in ipairs(items) do
+        if hasWord(candidate.name, word) then ordinal = ordinal + 1 end
+        if candidate == item then return ordinal == 1 and word or ordinal .. " " .. word end
+    end
+end
+
+local function pickSource(items, tried)
+    local best, rank
+    for _, item in ipairs(items) do
+        local p = sourcePriority(item.name)
+        if p and not tried[base(item.name)] and (not rank or p < rank) then best, rank = item, p end
+    end
+    return best
+end
+
+local function finish(success, note)
+    if not operation then return end
+    operation = nil
+    lastResult, lastFinished = success, getEpoch()
+    retryAt = getEpoch() + (success and 4 or 15)
+    if note then say(note) end
+    if success then send("look") end
+    raiseEvent("dgAutoLight.finished", success)
+end
+
+function light.isRunning() return operation ~= nil end
+function light.result() return lastFinished, lastResult end
+function light.request(fromScript)
+    if operation then return true end
+    local name, race = identity()
+    if name == "" or race == "" or getEpoch() < retryAt then return false end
+    local enabled = mode()
+    if not enabled and not (fromScript and not hasNightVision(race)) then return false end
+    local now = getEpoch()
+    operation = { character = name, phase = "inventory", tried = {}, now = now + 0.25, started = now }
+    raiseEvent("dgAutoLight.started")
+    return true
+end
+
+local function issue(command, phase, item)
+    operation.pending = { phase = phase, item = item, deadline = getEpoch() + 15 }
+    send(command)
+end
+
+local function readAgain()
+    operation.pending, operation.phase = nil, "inventory"
+end
+
+local function findPack(inv)
+    local found
+    for _, item in ipairs(inv) do
+        if not item.slot and wordFor(item.name) == "backpack" then
+            if found then return nil end
+            found = item
+        end
+    end
+    return found
+end
+
+local function inventoryReady(inv)
+    local op = operation
+    op.pending, op.phase, op.inv = nil, "decide", inv
+end
+
+local function decide(op)
+    local inv = op.inv
+    local pack, held, carried = findPack(inv), nil, {}
+    for _, item in ipairs(inv) do
+        if item.slot == "(both hands)" or item.slot == "(two hands)" then
+            return finish(false, "Free the left hand from your two-handed weapon to use a light.")
+        elseif item.slot == "(left hand)" or item.slot == "(shield arm)" then
+            if held then return finish(false, "Could not identify a single item to remove from your left hand.") end
+            held = item
+        elseif not item.slot then
+            carried[#carried + 1] = item
+        end
+    end
+    local candidate = pickSource(carried, op.tried)
+    if held and sourcePriority(held.name) then
+        if (held.name:match("^glowing ") or held.name:match("^flaming ") or held.name:match("^lit "))
+            and not op.tried[base(held.name)] then
+            return finish(true, "A light is already readied.")
+        end
+        op.tried[base(held.name)] = true
+    end
+    if (not candidate or held or op.stow) and not pack then
+        return finish(false, "Carry one backpack for spare lights and left-hand gear.")
+    end
+    local packWord = pack and selectItem(inv, pack, "backpack")
+    if pack and pack.name:match("^locked ") and (not candidate or held or op.stow) then
+        return finish(false, "The backpack is locked.")
+    end
+    if pack and pack.name:match("^closed ") and (not candidate or held or op.stow) then
+        return issue("open " .. packWord, "open", pack)
+    end
+    if op.stow then
+        local target
+        for _, item in ipairs(carried) do
+            if item.name == op.stow then
+                if target then return finish(false, "The removed item has an identical carried copy.") end
+                target = item
+            end
+        end
+        local selector = target and selectItem(inv, target, wordFor(target.name))
+        if not selector then return finish(false, "Could not find the removed item in carried inventory.") end
+        return issue("put " .. selector .. " in " .. packWord, "stow", target)
+    end
+    if not candidate and not op.inside then return issue("look in " .. packWord, "pack") end
+    local spare = not candidate and pickSource(op.inside, op.tried)
+    if not candidate and not spare then
+        return finish(false, "No usable lantern, lamp, or torch in inventory or your backpack.")
+    end
+    if held then
+        local selector = selectItem(inv, held, wordFor(held.name))
+        if not selector then return finish(false, "Could not identify the item in your left hand.") end
+        return issue("remove " .. selector, "remove", held)
+    end
+    if candidate then
+        local selector = selectItem(inv, candidate, wordFor(candidate.name))
+        return issue("ready " .. selector, "ready", candidate)
+    end
+    return issue("get " .. selectItem(op.inside, spare, wordFor(spare.name)) .. " from " .. packWord, "get", spare)
+end
+
+local function tick()
+    local op = operation
+    if not op then return end
+    local now = getEpoch()
+    if identity() ~= op.character then return finish(false) end
+    if now - op.started >= 90 then return finish(false, "Light setup timed out.") end
+    if op.pending then
+        if now >= op.pending.deadline then
+            if op.pending.phase == "ready" then
+                op.tried[base(op.pending.item.name)] = true
+                return readAgain()
+            end
+            return finish(false, "No reply while setting up the light. Check your inventory.")
+        end
+        return
+    end
+    local vitals = gmcp and gmcp.Char and gmcp.Char.Vitals or {}
+    if now < op.now or (tonumber(vitals.roundtime) or 0) > 0 then return end
+    if op.phase == "inventory" then issue("inventory", "inventory")
+    elseif op.phase == "decide" then decide(op) end
+end
+
+local function readPack(pending, line)
+    local contents = line:match("^inside the .-backpack you see (.+)$")
+    if contents then
+        pending.contents = contents
+    elseif pending.contents and line ~= "" and line ~= ">" then
+        pending.contents = pending.contents .. " " .. line
+    elseif line == "there is nothing inside that." or line == ">" then
+        operation.inside, operation.pending = {}, nil
+        return true
+    end
+    if pending.contents and pending.contents:match("%.$") then
+        local inside = {}
+        local list = pending.contents:gsub("%.$", ""):gsub(",?%s+and%s+(an?%s+)", ", %1")
+        for entry in list:gmatch("[^,]+") do
+            inside[#inside + 1] = { name = itemName(entry) }
+        end
+        operation.inside, operation.pending = inside, nil
+        return true
+    end
+end
+
+function light.isDark(raw)
+    local line = trim(raw)
+    return line:match("^it's too dark to see anything[!.]") ~= nil
+        or line:match("^it is too dark to see anything[!.]") ~= nil
+end
+
+local lastRemoteDark
+function light.remoteLookPending()
+    local now = getEpoch()
+    return (lastRemoteDark and now - lastRemoteDark < 0.1)
+        or (inspections[1] and now <= inspections[1])
+end
+
+-- A script can use this for a local room read after its own directional replies are handled.
+function light.waitForLocalLight(state, line)
+    if not light.isDark(line) or light.remoteLookPending() then return false end
+    if light.request(true) then state.autoLightWait = true; return true end
+    return false
+end
+
+function light.waiting(state)
+    if light.isRunning() then return true end
+    if not state.autoLightWait then return false end
+    state.autoLightWait = nil
+    return false, true
+end
+
+local function observe(raw)
+    local line = trim(raw)
+    local inspection = inspections[1]
+    if inspection and getEpoch() > inspection then inspections = {}; inspection = nil end
+    if inspection and (line:match("^obvious exits:") or line:match("^obvious paths:")
+        or light.isDark(raw) or line == "there is nothing in that direction!") then
+        table.remove(inspections, 1)
+        if light.isDark(raw) then lastRemoteDark = getEpoch() end
+        return
+    end
+    if line == "** command queue cleared." then inspections = {} end
+    if light.isDark(raw) then light.request(false); return end
+    local op = operation
+    if not op then return end
+    local delay = tonumber(line:match("^%[([%d.]+) sec%. delay%]$"))
+    if delay then
+        op.now = math.max(op.now, getEpoch() + delay + 0.25)
+        if op.pending then op.pending.deadline = math.max(op.pending.deadline, op.now + 8) end
+        return
+    end
+    local pending = op.pending
+    if not pending then return end
+    local phase, item = pending.phase, pending.item
+    if phase == "inventory" then
+        if line == "items equipped:" then pending.inv, pending.section = {}, "equipped"
+        elseif line == "items carried:" and pending.inv then pending.section = "carried"
+        elseif line:match("^your inventory totals ") and pending.section == "carried" then
+            return inventoryReady(pending.inv)
+        elseif pending.inv then
+            local text, slot = line:match("^(.-)%s+%[[%d%.]+%s+lbs?%]%s*(.*)$")
+            if text then pending.inv[#pending.inv + 1] = { name = itemName(text),
+                slot = pending.section == "equipped" and slot or nil } end
+        end
+        return
+    elseif phase == "pack" and readPack(pending, line) then return
+    elseif phase == "open" and (line:match("^you open .-backpack%.$") or line == "but it's already opened!") then
+        return readAgain()
+    elseif phase == "remove" then
+        local removed = line:match("^you remove your (.+)%.$") or line:match("^you unready your (.+)%.$")
+            or line:match("^you extinguish your (.+)%.$")
+        if removed then
+            if base(itemName(removed)) ~= base(item.name) then return finish(false, "Removal reply named a different item.") end
+            op.stow = line:match("^you extinguish ") and base(itemName(removed)) or itemName(removed)
+            return readAgain()
+        end
+    elseif phase == "stow" then
+        local stored = line:match("^you place the (.+) within your .-backpack%.$")
+        if stored then
+            if base(itemName(stored)) ~= base(item.name) then return finish(false, "Backpack reply named a different item.") end
+            op.stow, op.inside = nil, nil
+            return readAgain()
+        end
+    elseif phase == "get" then
+        local got = line:match("^you remove the (.+) from your .-backpack%.$")
+        if got then
+            if base(itemName(got)) ~= base(item.name) then return finish(false, "Backpack reply named a different item.") end
+            op.inside = nil
+            return readAgain()
+        end
+    elseif phase == "ready" then
+        local lit = line:match("^you light the (.+)%.$")
+        if lit and base(itemName(lit)) == base(item.name) then
+            return finish(true, "Readied " .. itemName(lit) .. ".")
+        end
+        if line:find("no fuel", 1, true) or line:find("no oil", 1, true) or line:match("out of ") or line:match("won't light")
+            or line:match("will not light") or line:match("is spent") or line:match("has burned out") then
+            op.tried[base(item.name)] = true
+            return readAgain()
+        end
+    end
+    local failed = line == "i don't see what you are referring to." or line:match("^i see no ")
+        or line:match("^you see no ") or line:match("^you can't ") or line:match("^you cannot ")
+        or line:match("^your left hand isn't free") or line:match("^no room ") or line:match("^there is not enough room ")
+        or line:match("^%* type%-ahead queue full") or line == "** command queue cleared."
+        or line:match("^it is locked") or line:match("^it's locked")
+    if failed then
+        if line == "** command queue cleared." or line:match("^%* type%-ahead queue full") then
+            return finish(false, "Light setup was interrupted by the game queue.")
+        end
+        if phase == "ready" and item and not line:match("^your left hand") then
+            op.tried[base(item.name)] = true
+            return readAgain()
+        end
+        return finish(false, "Light setup paused. " .. raw)
+    end
+end
+
+local directionWords = { n=true,s=true,e=true,w=true,ne=true,nw=true,se=true,sw=true,u=true,d=true,
+    north=true,south=true,east=true,west=true,northeast=true,northwest=true,southeast=true,southwest=true,up=true,down=true }
+events[#events+1] = registerAnonymousEventHandler("sysDataSendRequest", function(_, command)
+    local verb, direction = trim(command):match("^(%a+) (%a+)$")
+    if (verb == "look" or verb == "l") and directionWords[direction] then
+        if inspections[1] and getEpoch() > inspections[1] then inspections = {} end
+        inspections[#inspections+1] = getEpoch() + 15
+    end
+end)
+events[#events+1] = registerAnonymousEventHandler("sysDisconnectionEvent", function()
+    operation, inspections, retryAt, lastRemoteDark = nil, {}, 0, nil
+end)
+local trigger = tempRegexTrigger([[^(.+)$]], function() observe(matches[2]) end)
+timer = tempTimer(0.25, tick, true)
+
+function light.command(action)
+    if action == "" or action == "status" then
+        local enabled, setting = mode()
+        local _, race = identity()
+        say(("v%s. %s (%s, %s)%s"):format(config.version, enabled and "On" or "Off",
+            setting, race ~= "" and race or "race pending", operation and ". Equipping a light." or "."))
+    elseif action == "on" or action == "off" or action == "auto" then
+        local name = identity()
+        if name == "" then return say("Wait for your GMCP character profile.") end
+        settings[name] = action ~= "auto" and action or nil
+        config.saveSettings(settings)
+        if action == "off" then finish(false) end
+        light.command("status")
+    elseif action == "now" then
+        retryAt = 0
+        if not light.request(true) then say("AutoLight skipped for this character.") end
+    else
+        say("autolight status | on | off | auto | now | check | update")
+    end
+end
+
+function light.dispose()
+    killTrigger(trigger)
+    killTimer(timer)
+    for _, id in ipairs(events) do killAnonymousEventHandler(id) end
+    if DGAutoLight == light then DGAutoLight = nil end
+end
+
+DGAutoLight = light
+return light
