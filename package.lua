@@ -1,4 +1,5 @@
-local config, makeEngine, makeUpdater, makeDigest, makeAbbreviations = ...
+local config, makeEngine, makeUpdater, makeDigest, makeAbbreviations, makeCoreClient, makeGameData = ...
+local coreClient = makeCoreClient and makeCoreClient()
 local name = "AutoLight"
 local root = getMudletHomeDir() .. "/DragonGateCombat"
 local package = {
@@ -31,7 +32,8 @@ local function hash(bytes)
     digest = digest or makeDigest()
     return digest.hex(bytes)
 end
-local updater = makeUpdater(package, { hex = hash })
+local updater = coreClient and coreClient.updater(package, makeUpdater, { hex = hash })
+    or makeUpdater(package, { hex = hash })
 
 if entries[name] and not config.version then return entries[name].run("update") end
 
@@ -52,6 +54,7 @@ if not config.version then
 end
 
 if entries[name] then entries[name].dispose() end
+local game = coreClient.fields("game", makeGameData())
 local settingsPath = package.directory .. "/settings.json"
 local function readSettings()
     local file = io.open(settingsPath, "rb")
@@ -73,10 +76,16 @@ local function saveSettings(settings)
     return wrote and closed and os.rename(settingsPath .. ".tmp", settingsPath)
 end
 
-local engine = makeEngine({ settings = readSettings(), saveSettings = saveSettings,
+local engine = makeEngine({ game = game, profiles = coreClient.fields("combatProfiles", {}), settings = readSettings(), saveSettings = saveSettings,
     say = package.say, version = package.version })
 -- The light setup is a helper and does not claim the combat slot.
 function package.isRunning() return false end
+package.updateBlocked = engine.isRunning
+package.suiteStatus = function()
+    if engine.isRunning() then return "Preparing light" end
+    local enabled, mode = engine.mode()
+    return mode == "auto" and (enabled and "Auto (enabled)" or "Auto (off)") or (enabled and "Enabled" or "Disabled")
+end
 
 function package.savePrevious(path, version)
     local archive = io.open(path, "rb")
@@ -102,7 +111,7 @@ function package.previous()
     if ok and type(value) == "table" then return value end
 end
 
-local abbreviate = makeAbbreviations()
+local abbreviate = coreClient.call("abbreviate", makeAbbreviations())
 local commands = "status/stats on off auto now help check update rollback"
 
 function package.run(action)

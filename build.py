@@ -55,10 +55,12 @@ def build(version, output):
     engine = lua_function("AutoLight.lua")
     updater = lua_function("updater.lua")
     digest = lua_function("sha256.lua")
+    client = lua_function("CoreClient.lua")
+    game_data = lua_function("GameData.lua")
 
     package = output / "AutoLight.mpackage"
     abbreviations = lua_function("CommandAbbreviations.lua")
-    runtime = initialize + f'initialize({{version = "{version}", repository = "{REPO}"}}, {engine}, {updater}, {digest}, {abbreviations})\n'
+    runtime = initialize + f'initialize({{version = "{version}", repository = "{REPO}"}}, {engine}, {updater}, {digest}, {abbreviations}, {client}, {game_data})\n'
     write_package(package, version, runtime, r"(?i)^autolight(?:[ \t]+(.*))?$")
 
     install = initialize + (

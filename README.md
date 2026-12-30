@@ -20,3 +20,5 @@ lua installPackage("https://github.com/wizzydizzy-ctrl/dragons-gate-autolight/re
 - `autolight check` and `autolight update` check for and apply GitHub releases.
 
 Build a package with `python3 build.py 0.1.0 --output dist/v0.1.0`.
+
+With Dragon’s Gate Core installed, use `dgcore status` and `dgcore update` to manage this package alongside the rest of the suite.

@@ -18,6 +18,7 @@ local function identity()
 end
 
 local function hasNightVision(race)
+    if config.profiles and config.profiles.hasNightVision then return config.profiles.hasNightVision(race) end
     return nightRaces[race] or race:find("dragon", 1, true) ~= nil
 end
 
@@ -82,8 +83,12 @@ local function pickSource(items, tried)
 end
 
 local function hudInventory(name)
-    local hud = DGHUD and DGHUD.controller
-    local state = hud and hud.last_state
+    local state, hud
+    if config.game then state, hud = config.game.characterState(name)
+    else
+        hud = DGHUD and DGHUD.controller
+        state = hud and hud.last_state
+    end
     if not state or trim(state.character and state.character.name) ~= name then return end
     local refresh = hud.quiet_refresh
     if not refresh then return end
@@ -121,6 +126,8 @@ local function finish(success, note)
     if success then send("look") end
     raiseEvent("dgAutoLight.finished", success)
 end
+
+light.mode = mode
 
 function light.isRunning() return operation ~= nil end
 function light.result() return lastFinished, lastResult end
@@ -363,7 +370,9 @@ local function observe(raw)
         elseif line:match("^your inventory totals ") and pending.section == "carried" then
             return inventoryReady(pending.inv)
         elseif pending.inv then
-            local text, slot = line:match("^(.-)%s+%[[%d%.]+%s+lbs?%]%s*(.*)$")
+            local text, slot
+            if config.game then text, slot = config.game.inventoryLabel(line)
+            else text, slot = line:match("^(.-)%s+%[[%d%.]+%s+lbs?%]%s*(.*)$") end
             if text then pending.inv[#pending.inv + 1] = { name = itemName(text),
                 slot = pending.section == "equipped" and slot or nil } end
         end
