@@ -4,7 +4,7 @@ AutoLight listens for the game's “It's too dark to see anything!” message. I
 
 It checks your inventory for a lantern, lamp, or torch and looks in your backpack when necessary. A usable light is confirmed before removing anything from your left hand. If that hand holds a shield or another item, AutoLight removes it, puts it in the backpack, retrieves the light if needed, and readies it. Commands wait for game replies. If a light is spent or fails to light, AutoLight tries another available source. It looks again once light is confirmed.
 
-Carry an intact light source and one accessible backpack if you have gear to stow or need to retrieve a spare light. A two-handed weapon must be freed manually. After a failed attempt, `autolight now` retries immediately. AutoLight leaves the light readied until you decide to remove it.
+Carry an intact light source and one accessible backpack if you have gear to stow or need to retrieve a spare light. A two-handed weapon must be freed manually. After a failed attempt, `autolight now` retries immediately. Scripts that called AutoLight wait for illumination or a room change. AutoLight leaves the light readied until you decide to remove it.
 
 ## Install in Mudlet
 

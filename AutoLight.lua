@@ -246,17 +246,26 @@ function light.remoteLookPending()
 end
 
 -- A script can use this for a local room read after its own directional replies are handled.
+local function roomNumber()
+    local room = gmcp and gmcp.Room and gmcp.Room.Info
+    return room and tonumber(room.num)
+end
+
 function light.waitForLocalLight(state, line)
     if not light.isDark(line) or light.remoteLookPending() then return false end
-    if light.request(true) then state.autoLightWait = true; return true end
-    return false
+    if state.autoLightWait then return true end
+    if not light.request(true) then return false end
+    state.autoLightWait = { character = identity(), room = roomNumber() }
+    return true
 end
 
 function light.waiting(state)
     if light.isRunning() then return true end
-    if not state.autoLightWait then return false end
+    local wait = state.autoLightWait
+    if not wait then return false end
+    if not lastResult and wait.character == identity() and wait.room == roomNumber() then return true end
     state.autoLightWait = nil
-    return false, true
+    return false, lastResult == true
 end
 
 local function observe(raw)
@@ -272,7 +281,13 @@ local function observe(raw)
     if line == "** command queue cleared." then inspections = {} end
     if light.isDark(raw) then light.request(false); return end
     local op = operation
-    if not op then return end
+    if not op then
+        if line:match("^you light the .+%.$") or line == "this room is illuminated."
+            or line == "this area is illuminated." then
+            lastResult, lastFinished = true, getEpoch()
+        end
+        return
+    end
     local delay = tonumber(line:match("^%[([%d.]+) sec%. delay%]$"))
     if delay then
         op.now = math.max(op.now, getEpoch() + delay + 0.25)
@@ -356,7 +371,7 @@ events[#events+1] = registerAnonymousEventHandler("sysDataSendRequest", function
     end
 end)
 events[#events+1] = registerAnonymousEventHandler("sysDisconnectionEvent", function()
-    operation, inspections, retryAt, lastRemoteDark = nil, {}, 0, nil
+    operation, inspections, retryAt, lastRemoteDark, lastResult, lastFinished = nil, {}, 0, nil, nil, nil
 end)
 local trigger = tempRegexTrigger([[^(.+)$]], function() observe(matches[2]) end)
 timer = tempTimer(0.25, tick, true)
