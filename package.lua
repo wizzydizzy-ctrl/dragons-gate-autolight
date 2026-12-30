@@ -75,7 +75,8 @@ end
 
 local engine = makeEngine({ settings = readSettings(), saveSettings = saveSettings,
     say = package.say, version = package.version })
-package.isRunning = engine.isRunning
+-- The light setup is a helper and does not claim the combat slot.
+function package.isRunning() return false end
 
 function package.savePrevious(path, version)
     local archive = io.open(path, "rb")
@@ -103,7 +104,10 @@ end
 
 function package.run(action)
     action = (action or ""):lower():match("^%s*(.-)%s*$")
-    if action == "check" or action == "update" then return updater.fetch(action) end
+    if action == "check" or action == "update" then
+        if action == "update" and engine.isRunning() then return package.say("Wait for the light setup to finish.") end
+        return updater.fetch(action)
+    end
     if action == "rollback" then return updater.rollback() end
     if action == "help" then package.say("Version " .. package.version .. ".") end
     if action == "help" then package.say("autolight check | update | rollback.") end
