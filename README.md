@@ -1,5 +1,7 @@
 # Dragon's Gate AutoLight
 
+After the script name, use a unique prefix of at least three letters or a singular or plural form. For example, try `autolight aut` or `autolight stat`. Ambiguous prefixes list the available choices.
+
 AutoLight listens for the game's “It's too dark to see anything!” message. It starts enabled for races without night vision, including Monitanians. Dragons (including Dracos and Drakes), Leuians, and Hithuals start disabled.
 
 It checks for a lantern, lamp, or torch. It reuses a fresh inventory report from DGHUD when the left hand appears free and uses the last backpack report to choose which light to retrieve first. In darkness it takes the light directly from the backpack, since the game can refuse to show its contents. When the left hand holds gear, AutoLight confirms a light is available, removes the gear, and puts it in the backpack before readying the light. If a light is spent, AutoLight tries another. It waits for game replies and looks again once the light is on.

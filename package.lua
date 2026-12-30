@@ -1,4 +1,4 @@
-local config, makeEngine, makeUpdater, makeDigest = ...
+local config, makeEngine, makeUpdater, makeDigest, makeAbbreviations = ...
 local name = "AutoLight"
 local root = getMudletHomeDir() .. "/DragonGateCombat"
 local package = {
@@ -102,8 +102,13 @@ function package.previous()
     if ok and type(value) == "table" then return value end
 end
 
+local abbreviate = makeAbbreviations()
+local commands = "status/stats on off auto now help check update rollback"
+
 function package.run(action)
-    action = (action or ""):lower():match("^%s*(.-)%s*$")
+    local problem
+    action, problem = abbreviate(action, commands)
+    if problem then return package.say(problem) end
     if action == "check" or action == "update" then
         if action == "update" and engine.isRunning() then return package.say("Wait for the light setup to finish.") end
         return updater.fetch(action)

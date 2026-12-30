@@ -57,7 +57,8 @@ def build(version, output):
     digest = lua_function("sha256.lua")
 
     package = output / "AutoLight.mpackage"
-    runtime = initialize + f'initialize({{version = "{version}", repository = "{REPO}"}}, {engine}, {updater}, {digest})\n'
+    abbreviations = lua_function("CommandAbbreviations.lua")
+    runtime = initialize + f'initialize({{version = "{version}", repository = "{REPO}"}}, {engine}, {updater}, {digest}, {abbreviations})\n'
     write_package(package, version, runtime, r"(?i)^autolight(?:[ \t]+(.*))?$")
 
     install = initialize + (
