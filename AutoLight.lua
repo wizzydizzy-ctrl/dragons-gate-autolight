@@ -5,7 +5,7 @@ local operation, lastResult, lastFinished, timer
 local events = {}
 local retryAt = 0
 local inspections = {}
-local roundtimeCharacter, roundtimeValue, gmcpReadyAt
+local roundtimeCharacter, roundtimeValue, gmcpReadyAt, textReadyAt, nightfallAt
 local lightWords = { "lantern", "lamp", "torch" }
 local nightRaces = { dragon = true, draco = true, drake = true, wyrm = true, leuian = true, hithual = true }
 
@@ -20,7 +20,7 @@ end
 
 local function trackRoundtime(now, character)
     if roundtimeCharacter ~= character then
-        roundtimeCharacter, roundtimeValue, gmcpReadyAt = character, nil, nil
+        roundtimeCharacter, roundtimeValue, gmcpReadyAt, textReadyAt, nightfallAt = character, nil, nil, nil, nil
     end
     local vitals = gmcp and gmcp.Char and gmcp.Char.Vitals or {}
     local value = tonumber(vitals.roundtime)
@@ -144,7 +144,10 @@ light.mode = mode
 function light.isRunning() return operation ~= nil end
 function light.result() return lastFinished, lastResult end
 function light.request(fromScript, dark)
-    if operation then return true end
+    if operation then
+        if dark then operation.packDark = true end
+        return true
+    end
     local name, race = identity()
     if name == "" or race == "" or getEpoch() < retryAt then return false end
     local enabled = mode()
@@ -152,14 +155,17 @@ function light.request(fromScript, dark)
     local now = getEpoch()
     local inv, pack = hudInventory(name)
     operation = { character = name, phase = inv and "decide" or "inventory", inv = inv, cachedInventory = inv ~= nil,
-        hudPack = pack, packDark = dark == true, packTried = {}, tried = {}, now = now + 0.25, started = now }
+        hudPack = pack, packDark = dark == true, packTried = {}, tried = {}, started = now }
     raiseEvent("dgAutoLight.started")
     return true
 end
 
 local function issue(command, phase, item)
-    operation.pending = { phase = phase, item = item, deadline = getEpoch() + 15 }
+    local now = getEpoch()
+    operation.pending = { phase = phase, item = item, deadline = math.max(now + 15, (textReadyAt or 0) + 8, (gmcpReadyAt or 0) + 8) }
+    operation.sending = true
     send(command)
+    if operation then operation.sending = nil end
 end
 
 local function readAgain()
@@ -179,7 +185,18 @@ end
 
 local function inventoryReady(inv)
     local op = operation
-    op.pending, op.phase, op.inv, op.cachedInventory = nil, "decide", inv, false
+    op.pending, op.phase, op.inv, op.cachedInventory, op.inventoryChanged = nil, "decide", inv, false, nil
+end
+
+local function afterInventoryChange(op, item, added)
+    if op.inventoryChanged or op.cachedInventory then return readAgain() end
+    local word = wordFor(item.name)
+    -- A moved or newly carried item can change the ordering of duplicate nouns.
+    for _, existing in ipairs(op.inv) do
+        if existing ~= item and word and hasWord(existing.name, word) then return readAgain() end
+    end
+    if added then op.inv[#op.inv + 1] = item end
+    op.pending = nil
 end
 
 local function decide(op)
@@ -241,7 +258,7 @@ local function decide(op)
         if word then
             op.packTried[word] = true
             issue("get " .. word .. " from " .. packWord, "get")
-            op.pending.word = word
+            if operation and op.pending then op.pending.word = word end
             return
         end
     end
@@ -278,7 +295,8 @@ local function tick()
         end
         return
     end
-    if now < math.max(op.now, gmcpReadyAt or 0) then return end
+    if now < math.max(gmcpReadyAt or 0, (textReadyAt or 0) + 0.15) then return end
+    if op.inventoryChanged then op.phase = "inventory" end
     if op.phase == "inventory" then issue("inventory", "inventory")
     elseif op.phase == "decide" then decide(op) end
 end
@@ -342,6 +360,21 @@ end
 
 local function observe(raw)
     local line = trim(raw)
+    local now = getEpoch()
+    trackRoundtime(now, identity())
+    local delay = tonumber(line:match("^%[([%d.]+) sec%. delay%]$"))
+    if delay then
+        textReadyAt = math.max(textReadyAt or 0, now) + delay
+        local pending = operation and operation.pending
+        if pending then pending.deadline = math.max(pending.deadline, textReadyAt + 8) end
+        return
+    end
+    if line:match("^%[%s*night falls%. the sun has set%.%s*%]$") then
+        nightfallAt = now
+    elseif line == "the area darkens." and nightfallAt and now - nightfallAt <= 3 then
+        nightfallAt, lastResult = nil, nil
+        light.request(false, true)
+    end
     local inspection = inspections[1]
     if inspection and getEpoch() > inspection then inspections = {}; inspection = nil end
     if inspection and (line:match("^obvious exits:") or line:match("^obvious paths:")
@@ -375,12 +408,6 @@ local function observe(raw)
         end
         return
     end
-    local delay = tonumber(line:match("^%[([%d.]+) sec%. delay%]$"))
-    if delay then
-        op.now = math.max(op.now, getEpoch() + delay + 0.25)
-        if op.pending then op.pending.deadline = math.max(op.pending.deadline, op.now + 8) end
-        return
-    end
     local pending = op.pending
     if not pending then return end
     local phase, item = pending.phase, pending.item
@@ -388,6 +415,7 @@ local function observe(raw)
         if line == "items equipped:" then pending.inv, pending.section = {}, "equipped"
         elseif line == "items carried:" and pending.inv then pending.section = "carried"
         elseif line:match("^your inventory totals ") and pending.section == "carried" then
+            if pending.interleaved then return readAgain() end
             return inventoryReady(pending.inv)
         elseif pending.inv then
             local text, slot
@@ -399,21 +427,30 @@ local function observe(raw)
         return
     elseif phase == "pack" and readPack(pending, line) then return
     elseif phase == "open" and (line:match("^you open .-backpack%.$") or line == "but it's already opened!") then
-        return readAgain()
+        if op.inventoryChanged or op.cachedInventory then return readAgain() end
+        item.name = (item.name:gsub("^closed ", "open "))
+        op.pending = nil
+        return
     elseif phase == "remove" then
         local removed = line:match("^you remove your (.+)%.$") or line:match("^you unready your (.+)%.$")
             or line:match("^you extinguish your (.+)%.$")
         if removed then
             if base(itemName(removed)) ~= base(item.name) then return finish(false, "Removal reply named a different item.") end
             op.stow = line:match("^you extinguish ") and base(itemName(removed)) or itemName(removed)
-            return readAgain()
+            item.name, item.slot = op.stow, nil
+            return afterInventoryChange(op, item, false)
         end
     elseif phase == "stow" then
         local stored = line:match("^you place the (.+) within your .-backpack%.$")
         if stored then
             if base(itemName(stored)) ~= base(item.name) then return finish(false, "Backpack reply named a different item.") end
             op.stow, op.inside = nil, nil
-            return readAgain()
+            for index, entry in ipairs(op.inv) do
+                if entry == item then table.remove(op.inv, index); break end
+            end
+            if op.inventoryChanged or op.cachedInventory then return readAgain() end
+            op.pending = nil
+            return
         end
     elseif phase == "get" then
         local got = line:match("^you remove the (.+) from your .-backpack%.$")
@@ -423,7 +460,7 @@ local function observe(raw)
                 return finish(false, "Backpack reply named a different item.")
             end
             op.inside = nil
-            return readAgain()
+            return afterInventoryChange(op, {name = itemName(got)}, true)
         end
         if pending.word and (line:match("^i don't see any .- in there!$")
             or line:match("^you don't see any .- in there!$") or line == "i don't see what you are referring to.") then
@@ -434,7 +471,9 @@ local function observe(raw)
         if line:find("no fuel", 1, true) or line:find("no oil", 1, true) or line:match("out of ") or line:match("won't light")
             or line:match("will not light") or line:match("is spent") or line:match("has burned out") then
             op.tried[base(item.name)] = true
-            return readAgain()
+            if op.cachedInventory or op.inventoryChanged then return readAgain() end
+            op.pending = nil
+            return
         end
     end
     local failed = line == "i don't see what you are referring to." or line:match("^i see no ")
@@ -460,20 +499,26 @@ end
 
 local directionWords = { n=true,s=true,e=true,w=true,ne=true,nw=true,se=true,sw=true,u=true,d=true,
     north=true,south=true,east=true,west=true,northeast=true,northwest=true,southeast=true,southwest=true,up=true,down=true }
+local inventoryChanges = { get=true, take=true, put=true, give=true, drop=true, wear=true, ready=true,
+    remove=true, unready=true, open=true, close=true, lock=true, unlock=true, throw=true, shop=true }
 events[#events+1] = registerAnonymousEventHandler("sysDataSendRequest", function(_, command)
-    local verb, direction = trim(command):match("^(%a+) (%a+)$")
-    if (verb == "look" or verb == "l") and directionWords[direction] then
+    local verb, argument = trim(command):match("^(%a+)%s*(.*)$")
+    if operation and not operation.sending and inventoryChanges[verb] then
+        if operation.pending and operation.pending.phase == "inventory" then operation.pending.interleaved = true
+        else operation.inventoryChanged = true end
+    end
+    if (verb == "look" or verb == "l") and directionWords[argument] then
         if inspections[1] and getEpoch() > inspections[1] then inspections = {} end
         inspections[#inspections+1] = getEpoch() + 15
     end
 end)
 events[#events+1] = registerAnonymousEventHandler("sysDisconnectionEvent", function()
     operation, inspections, retryAt, lastRemoteDark, lastResult, lastFinished = nil, {}, 0, nil, nil, nil
-    roundtimeCharacter, roundtimeValue, gmcpReadyAt = nil, nil, nil
+    roundtimeCharacter, roundtimeValue, gmcpReadyAt, textReadyAt, nightfallAt = nil, nil, nil, nil, nil
 end)
 events[#events+1] = registerAnonymousEventHandler("gmcp.Char.Vitals", function() trackRoundtime(getEpoch(), identity()) end)
 local trigger = tempRegexTrigger([[^(.+)$]], function() observe(matches[2]) end)
-timer = tempTimer(0.25, tick, true)
+timer = tempTimer(0.15, tick, true)
 
 function light.command(action)
     if action == "" or action == "status" then
