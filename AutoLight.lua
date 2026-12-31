@@ -5,6 +5,7 @@ local operation, lastResult, lastFinished, timer
 local events = {}
 local retryAt = 0
 local inspections = {}
+local roundtimeCharacter, roundtimeValue, gmcpReadyAt
 local lightWords = { "lantern", "lamp", "torch" }
 local nightRaces = { dragon = true, draco = true, drake = true, wyrm = true, leuian = true, hithual = true }
 
@@ -15,6 +16,17 @@ end
 local function identity()
     local status = gmcp and gmcp.Char and gmcp.Char.Status or {}
     return trim(status.name), trim(status.race)
+end
+
+local function trackRoundtime(now, character)
+    if roundtimeCharacter ~= character then
+        roundtimeCharacter, roundtimeValue, gmcpReadyAt = character, nil, nil
+    end
+    local vitals = gmcp and gmcp.Char and gmcp.Char.Vitals or {}
+    local value = tonumber(vitals.roundtime)
+    if value and value >= 0 and value ~= roundtimeValue then
+        roundtimeValue, gmcpReadyAt = value, now + value
+    end
 end
 
 local function hasNightVision(race)
@@ -249,10 +261,12 @@ local function decide(op)
 end
 
 local function tick()
+    local now, character = getEpoch(), identity()
+    -- Unrelated vitals updates can repeat an expired roundtime value.
+    trackRoundtime(now, character)
     local op = operation
     if not op then return end
-    local now = getEpoch()
-    if identity() ~= op.character then return finish(false) end
+    if character ~= op.character then return finish(false) end
     if now - op.started >= 90 then return finish(false, "Light setup timed out.") end
     if op.pending then
         if now >= op.pending.deadline then
@@ -264,8 +278,7 @@ local function tick()
         end
         return
     end
-    local vitals = gmcp and gmcp.Char and gmcp.Char.Vitals or {}
-    if now < op.now or (tonumber(vitals.roundtime) or 0) > 0 then return end
+    if now < math.max(op.now, gmcpReadyAt or 0) then return end
     if op.phase == "inventory" then issue("inventory", "inventory")
     elseif op.phase == "decide" then decide(op) end
 end
@@ -340,6 +353,7 @@ local function observe(raw)
     if line == "** command queue cleared." then inspections = {} end
     local op = operation
     if light.isDark(raw) then
+        lastResult = nil
         local pending = op and op.pending
         if pending and pending.phase == "pack" then
             op.packDark, op.pending = true, nil
@@ -348,8 +362,14 @@ local function observe(raw)
         end
         return
     end
+    local lit = line:match("^you light the (.+)%.$")
+    if lit and sourcePriority(itemName(lit)) then
+        if op and identity() == op.character then return finish(true, "Readied " .. itemName(lit) .. ".") end
+        lastResult, lastFinished = true, getEpoch()
+        return
+    end
     if not op then
-        if line:match("^you light the .+%.$") or line == "this room is illuminated."
+        if line == "this room is illuminated."
             or line == "this area is illuminated." then
             lastResult, lastFinished = true, getEpoch()
         end
@@ -411,10 +431,6 @@ local function observe(raw)
             return
         end
     elseif phase == "ready" then
-        local lit = line:match("^you light the (.+)%.$")
-        if lit and base(itemName(lit)) == base(item.name) then
-            return finish(true, "Readied " .. itemName(lit) .. ".")
-        end
         if line:find("no fuel", 1, true) or line:find("no oil", 1, true) or line:match("out of ") or line:match("won't light")
             or line:match("will not light") or line:match("is spent") or line:match("has burned out") then
             op.tried[base(item.name)] = true
@@ -453,7 +469,9 @@ events[#events+1] = registerAnonymousEventHandler("sysDataSendRequest", function
 end)
 events[#events+1] = registerAnonymousEventHandler("sysDisconnectionEvent", function()
     operation, inspections, retryAt, lastRemoteDark, lastResult, lastFinished = nil, {}, 0, nil, nil, nil
+    roundtimeCharacter, roundtimeValue, gmcpReadyAt = nil, nil, nil
 end)
+events[#events+1] = registerAnonymousEventHandler("gmcp.Char.Vitals", function() trackRoundtime(getEpoch(), identity()) end)
 local trigger = tempRegexTrigger([[^(.+)$]], function() observe(matches[2]) end)
 timer = tempTimer(0.25, tick, true)
 
@@ -461,8 +479,9 @@ function light.command(action)
     if action == "" or action == "status" then
         local enabled, setting = mode()
         local _, race = identity()
-        say(("v%s. %s (%s, %s)%s"):format(config.version, enabled and "On" or "Off",
-            setting, race ~= "" and race or "race pending", operation and ". Equipping a light." or "."))
+        local step = operation and (operation.pending and operation.pending.phase or operation.phase)
+        say(("v%s. %s (%s, %s).%s"):format(config.version, enabled and "On" or "Off",
+            setting, race ~= "" and race or "race pending", step and " Light setup step: " .. step .. "." or ""))
     elseif action == "on" or action == "off" or action == "auto" then
         local name = identity()
         if name == "" then return say("Wait for your GMCP character profile.") end
